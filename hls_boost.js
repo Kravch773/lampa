@@ -1,7 +1,7 @@
 /*
  * HLS Boost — плагин для Lampa (desktop / web / Tizen / webOS / Android TV)
  *
- * Что делает (только когда видео играет через программный плеер hls.js):
+ * Что делает для HLS (когда видео играет через программный плеер hls.js):
  *  1. Убирает 10-секундный обрыв загрузки сегментов видео. В Lampa таймаут для плейлиста
  *     по ошибке ставится на ВСЕ запросы, из-за этого медленный сегмент обрывается ->
  *     "fragLoadError" -> качается заново -> видео встаёт.
@@ -9,8 +9,14 @@
  *  3. Больше повторов при сетевых сбоях сегментов.
  *  4. Автовосстановление после фатальных ошибок сети/декодера вместо "шума" на экране.
  *  5. Прячет с экрана нефатальные ошибки (fragLoadError fatal [false] и т.п.) — они всё равно в журнале.
- *  6. Журнал в Меню -> Консоль -> вкладка "HLS": скорость каждого сегмента, остановки, ошибки.
  *
+ * Что делает для прямых видео (mp4/mkv по http/https без hls.js):
+ *  6. Перехватывает сетевые ошибки <video> до обработчика Lampa и перезапускает загрузку
+ *     на том же элементе с той же секунды с сохранением дорожек, субтитров и паузы.
+ *  7. Сторож зависаний: если загрузка стоит без роста позиции и буфера дольше N секунд,
+ *     перезапускает поток с текущей секунды (с лимитом попыток и отдачей ошибки Lampa после лимита).
+ *
+ * Журнал: Меню -> Консоль -> вкладка "HLS".
  * Настройки: Настройки -> HLS Boost.
  * Код в ES5, чтобы работал на старых телевизорах.
  */
@@ -20,7 +26,7 @@
   if (window.__hls_boost_loaded) return;
   window.__hls_boost_loaded = true;
 
-  var VERSION = '1.0.0';
+  var VERSION = '1.1.0';
 
   // ---------------------------------------------------------------- настройки
   function storageField(name, def) {
@@ -48,6 +54,13 @@
     var def = isTv() ? 60 : 90;
     var v = parseInt(storageField('hls_boost_buffer', 'auto'), 10);
     return v > 0 ? v : def;
+  }
+  function nativeStallSeconds() {
+    var raw = storageField('hls_boost_native_stall', 'auto');
+    if (raw === 'off' || raw === 'false' || raw === false || raw === 0 || raw === '0') return 0;
+    var def = isTv() ? 20 : 15;
+    var v = parseInt(raw, 10);
+    return v >= 10 ? v : def;
   }
 
   // ---------------------------------------------------------------- журнал
@@ -371,6 +384,634 @@
 
   hookHls();
 
+  // ---------------------------------------------------------------- автовосстановление прямых видео (mp4/mkv)
+  var NATIVE_MAX_ATTEMPTS = 5;
+  var NATIVE_WINDOW_MS = 120000;
+  var NATIVE_DELAYS = [1000, 2000, 4000, 8000, 15000];
+  var NATIVE_GUARD_MS = 20000;
+  var nativeState = null;
+  var destroyHooked = false;
+
+  function isNativeEnabled() {
+    return isOn('hls_boost_enabled') && isOn('hls_boost_native');
+  }
+  function getPlayerVideo() {
+    try {
+      return window.Lampa && Lampa.PlayerVideo && typeof Lampa.PlayerVideo.video === 'function'
+        ? Lampa.PlayerVideo.video()
+        : null;
+    } catch (e) {
+      return null;
+    }
+  }
+  function isInDom(el) {
+    if (!el) return false;
+    if (typeof el.isConnected === 'boolean') return el.isConnected;
+    try {
+      return Boolean(document.documentElement && document.documentElement.contains(el));
+    } catch (e) {
+      return true;
+    }
+  }
+  function toPlayUrl(url) {
+    var u = String(url || '');
+    try {
+      if (window.Lampa && Lampa.Torserver && typeof Lampa.Torserver.toPlayUrl === 'function') {
+        u = Lampa.Torserver.toPlayUrl(u);
+      }
+    } catch (e) {}
+    return u.replace(/([?&])preload(?=&|#|$)/, '$1play');
+  }
+  function normalizeSrc(url) {
+    return toPlayUrl(url).replace(/#.*$/, '');
+  }
+  function isDirectVideo(el) {
+    if (!el || el.tagName !== 'VIDEO' || el.destroy) return false;
+    if (el !== getPlayerVideo()) return false;
+    var attr = el.getAttribute('src');
+    if (!attr) return false;
+    var src = el.src || attr;
+    if (!/^https?:\/\//i.test(src)) return false;
+    if (src.indexOf('/gst/') !== -1) return false;
+    return true;
+  }
+  function bufferedEndNear(video, t) {
+    try {
+      var b = video.buffered;
+      var best = 0;
+      for (var i = 0; i < b.length; i++) {
+        var s = b.start(i);
+        var e = b.end(i);
+        if (e >= t - 0.5 && s <= t + 2.0 && e > best) best = e;
+      }
+      return best;
+    } catch (err) {
+      return 0;
+    }
+  }
+  function clearRecoveryTimers(st) {
+    if (!st) return;
+    if (st.retryTimer) {
+      clearTimeout(st.retryTimer);
+      st.retryTimer = null;
+    }
+    if (st.guardTimer) {
+      clearTimeout(st.guardTimer);
+      st.guardTimer = null;
+    }
+  }
+  function stopStallWatch(st) {
+    if (!st) return;
+    if (st.stallTimer) {
+      clearInterval(st.stallTimer);
+      st.stallTimer = null;
+    }
+    st.stallSince = 0;
+  }
+  function resetNativeState() {
+    if (nativeState) {
+      clearRecoveryTimers(nativeState);
+      stopStallWatch(nativeState);
+    }
+    nativeState = null;
+  }
+  function ensureDestroyHook() {
+    if (destroyHooked) return;
+    try {
+      if (window.Lampa && Lampa.PlayerVideo && Lampa.PlayerVideo.listener &&
+          typeof Lampa.PlayerVideo.listener.follow === 'function') {
+        destroyHooked = true;
+        Lampa.PlayerVideo.listener.follow('destroy', function () {
+          resetNativeState();
+        });
+      }
+    } catch (e) {}
+  }
+  function getNativeState(video) {
+    ensureDestroyHook();
+    var rawSrc = video.src || video.getAttribute('src') || '';
+    var norm = normalizeSrc(rawSrc);
+    if (!nativeState || nativeState.video !== video || (norm && nativeState.normSrc && nativeState.normSrc !== norm)) {
+      resetNativeState();
+      nativeState = {
+        video: video,
+        baseSrc: rawSrc,
+        normSrc: norm,
+        started: false,
+        hadFiniteDuration: false,
+        lastTime: 0,
+        userPaused: false,
+        gaveUp: false,
+        recovering: false,
+        reloadingNow: false,
+        recoverStartedAt: 0,
+        seekIssued: false,
+        seekDone: false,
+        reloadLoadedData: false,
+        swallowLoadedData: false,
+        isLive: false,
+        targetPos: 0,
+        actualDest: 0,
+        wantPlay: true,
+        hadAudioTracks: false,
+        allAudioDisabled: false,
+        savedAudioIdx: -1,
+        savedTextTracks: [],
+        savedRate: 1,
+        attempts: [],
+        retryTimer: null,
+        guardTimer: null,
+        stallTimer: null,
+        stallSince: 0,
+        stallLastTime: 0,
+        stallLastBufEnd: 0
+      };
+    }
+    return nativeState;
+  }
+  function translateLampa(key, fallback) {
+    try {
+      if (window.Lampa && Lampa.Lang && typeof Lampa.Lang.translate === 'function') {
+        var t = Lampa.Lang.translate(key);
+        if (t && t !== key) return t;
+      }
+    } catch (e) {}
+    return fallback;
+  }
+  function formatLampaError(mediaError, fallbackMsg) {
+    if (mediaError && typeof mediaError.code !== 'undefined') {
+      var msg = String(mediaError.message || '').toUpperCase();
+      if (mediaError.code === 3) return translateLampa('player_error_one', 'Ошибка декодирования');
+      if (mediaError.code === 4) return translateLampa('player_error_two', 'Формат не поддерживается или источник недоступен');
+      return 'code [' + mediaError.code + '] details [' + msg + ']';
+    }
+    return fallbackMsg || 'code [2] details [NETWORK STALL TIMEOUT]';
+  }
+  function snapshotPlaybackState(video, st) {
+    var dur = video.duration;
+    if (dur > 0 && isFinite(dur)) st.hadFiniteDuration = true;
+    st.isLive = !st.hadFiniteDuration;
+    var pos = video.currentTime > 0 ? video.currentTime : (st.lastTime || 0);
+    st.targetPos = st.isLive ? 0 : pos;
+    st.wantPlay = !st.userPaused;
+    st.savedRate = video.playbackRate || 1;
+
+    st.hadAudioTracks = false;
+    st.allAudioDisabled = false;
+    st.savedAudioIdx = -1;
+    try {
+      if (video.audioTracks && video.audioTracks.length) {
+        st.hadAudioTracks = true;
+        for (var i = 0; i < video.audioTracks.length; i++) {
+          if (video.audioTracks[i].enabled || video.audioTracks[i].selected) {
+            st.savedAudioIdx = i;
+            break;
+          }
+        }
+        if (st.savedAudioIdx === -1) st.allAudioDisabled = true;
+      }
+    } catch (e) {}
+
+    st.savedTextTracks = [];
+    try {
+      if (video.textTracks && video.textTracks.length) {
+        for (var j = 0; j < video.textTracks.length; j++) {
+          st.savedTextTracks.push({
+            mode: video.textTracks[j].mode,
+            selected: Boolean(video.textTracks[j].selected)
+          });
+        }
+      }
+    } catch (e) {}
+  }
+  function restoreTracksAndRate(video, st) {
+    try {
+      if (st.savedRate && st.savedRate !== 1 && video.playbackRate !== st.savedRate) {
+        video.playbackRate = st.savedRate;
+      }
+    } catch (e) {}
+
+    try {
+      if (st.hadAudioTracks && video.audioTracks && video.audioTracks.length) {
+        var idx = st.savedAudioIdx;
+        if (st.allAudioDisabled) {
+          for (var k = 0; k < video.audioTracks.length; k++) {
+            video.audioTracks[k].enabled = false;
+            video.audioTracks[k].selected = false;
+          }
+        } else if (idx >= 0 && idx < video.audioTracks.length) {
+          for (var i = 0; i < video.audioTracks.length; i++) {
+            var on = i === idx;
+            video.audioTracks[i].enabled = on;
+            video.audioTracks[i].selected = on;
+          }
+        }
+      }
+    } catch (e) {}
+
+    try {
+      if (st.savedTextTracks.length && video.textTracks && video.textTracks.length) {
+        var count = Math.min(st.savedTextTracks.length, video.textTracks.length);
+        for (var j = 0; j < count; j++) {
+          video.textTracks[j].mode = st.savedTextTracks[j].mode;
+          video.textTracks[j].selected = st.savedTextTracks[j].selected;
+        }
+      }
+    } catch (e) {}
+  }
+  function refreshLampaTrackLists(video) {
+    try {
+      if (!window.Lampa || !Lampa.PlayerVideo || !Lampa.PlayerVideo.listener) return;
+      if (video.audioTracks && video.audioTracks.length) {
+        var tr = [];
+        for (var i = 0; i < video.audioTracks.length; i++) {
+          video.audioTracks[i].selected = Boolean(video.audioTracks[i].enabled);
+          tr.push(video.audioTracks[i]);
+        }
+        Lampa.PlayerVideo.listener.send('tracks', { tracks: tr });
+      }
+      if (!video.customSubs && video.textTracks && video.textTracks.length) {
+        var sb = [];
+        for (var j = 0; j < video.textTracks.length; j++) {
+          video.textTracks[j].selected = video.textTracks[j].mode === 'showing';
+          sb.push(video.textTracks[j]);
+        }
+        Lampa.PlayerVideo.listener.send('subs', { subs: sb });
+      }
+    } catch (e) {}
+  }
+  function giveUpNative(video, st, reason, mediaError) {
+    var count = st.attempts.length;
+    var errText = formatLampaError(mediaError, 'code [2] details [' + String(reason || 'RECOVERY FAILED').toUpperCase() + ']');
+    clearRecoveryTimers(st);
+    stopStallWatch(st);
+    st.recovering = false;
+    st.seekIssued = false;
+    st.seekDone = false;
+    st.reloadLoadedData = false;
+    st.gaveUp = true;
+    log('NATIVE GAVE UP after ' + count + ' attempts: ' + errText);
+    try {
+      if (window.Lampa && Lampa.PlayerVideo && Lampa.PlayerVideo.listener) {
+        Lampa.PlayerVideo.listener.send('error', { error: errText, fatal: true });
+      }
+    } catch (e) {}
+    if (!mediaError && video === getPlayerVideo()) {
+      try {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      } catch (e) {}
+    }
+  }
+  function triggerNativeRecovery(video, st, reason, mediaError) {
+    if (st.gaveUp) return;
+    var now = Date.now();
+    var recent = [];
+    for (var i = 0; i < st.attempts.length; i++) {
+      if (now - st.attempts[i] < NATIVE_WINDOW_MS) recent.push(st.attempts[i]);
+    }
+    st.attempts = recent;
+
+    if (st.attempts.length >= NATIVE_MAX_ATTEMPTS) {
+      giveUpNative(video, st, reason, mediaError);
+      return;
+    }
+
+    if (!st.recovering) {
+      snapshotPlaybackState(video, st);
+      st.recovering = true;
+      st.recoverStartedAt = now;
+    }
+
+    clearRecoveryTimers(st);
+    stopStallWatch(st);
+    st.seekIssued = false;
+    st.seekDone = false;
+    st.reloadLoadedData = false;
+
+    st.attempts.push(now);
+    var attemptNum = st.attempts.length;
+    var delay = NATIVE_DELAYS[attemptNum - 1] || 15000;
+
+    if (reason === 'error') {
+      var code = mediaError ? mediaError.code : 0;
+      var msg = mediaError && mediaError.message ? ' (' + mediaError.message + ')' : '';
+      log('NATIVE ERROR code=' + code + msg + ' t=' + st.targetPos.toFixed(1) +
+        ' attempt=' + attemptNum + '/' + NATIVE_MAX_ATTEMPTS + ' retryIn=' + delay + 'ms');
+    } else if (reason === 'timeout') {
+      log('NATIVE ERROR timeout waiting for reload t=' + st.targetPos.toFixed(1) +
+        ' attempt=' + attemptNum + '/' + NATIVE_MAX_ATTEMPTS + ' retryIn=' + delay + 'ms');
+    }
+
+    st.retryTimer = setTimeout(function () {
+      st.retryTimer = null;
+      if (!st.recovering || st !== nativeState || video !== getPlayerVideo() || !isInDom(video) || !isNativeEnabled()) {
+        resetNativeState();
+        return;
+      }
+      var reloadUrl = toPlayUrl(st.baseSrc);
+      st.baseSrc = reloadUrl;
+      st.normSrc = normalizeSrc(reloadUrl);
+      st.seekIssued = false;
+      st.seekDone = false;
+      st.reloadLoadedData = false;
+      st.swallowLoadedData = true;
+
+      log('NATIVE RELOAD at t=' + st.targetPos.toFixed(1) + ' attempt=' + attemptNum + '/' +
+        NATIVE_MAX_ATTEMPTS + ' url=' + shortUrl(reloadUrl));
+
+      st.guardTimer = setTimeout(function () {
+        st.guardTimer = null;
+        if (!st.recovering || st !== nativeState || video !== getPlayerVideo() || !isInDom(video)) {
+          resetNativeState();
+          return;
+        }
+        triggerNativeRecovery(video, st, 'timeout', null);
+      }, NATIVE_GUARD_MS);
+
+      st.reloadingNow = true;
+      try {
+        video.src = reloadUrl;
+        video.load();
+      } catch (err) {
+        st.reloadingNow = false;
+        triggerNativeRecovery(video, st, 'timeout', null);
+        return;
+      }
+      st.reloadingNow = false;
+    }, delay);
+  }
+  function completeNativeRecovery(video, st) {
+    if (!st.recovering) return;
+    clearRecoveryTimers(st);
+    stopStallWatch(st);
+    restoreTracksAndRate(video, st);
+    refreshLampaTrackLists(video);
+
+    var elapsed = Date.now() - (st.recoverStartedAt || Date.now());
+    var wantPlay = st.wantPlay;
+    st.recovering = false;
+    st.seekIssued = false;
+    st.seekDone = false;
+    st.reloadLoadedData = false;
+    if (video.currentTime > 0) st.lastTime = video.currentTime;
+
+    log('NATIVE RESUMED after ' + elapsed + 'ms at t=' + (video.currentTime || 0).toFixed(1) +
+      (wantPlay ? '' : ' (paused)'));
+
+    if (wantPlay) {
+      try {
+        var p = video.play();
+        if (p && typeof p.then === 'function' && p['catch']) {
+          p['catch'](function () {});
+        }
+      } catch (e) {}
+    }
+  }
+  function startStallWatch(video, st, resetClock) {
+    if (!isNativeEnabled() || !st.started || st.recovering || st.gaveUp) return;
+    var limitSec = nativeStallSeconds();
+    if (limitSec <= 0) return;
+    if (st.userPaused || (video.paused && !video.seeking) || video.ended) return;
+
+    var now = Date.now();
+    var cur = video.currentTime || 0;
+    var buf = bufferedEndNear(video, cur);
+    if (!st.stallTimer || resetClock) {
+      st.stallSince = now;
+      st.stallLastTime = cur;
+      st.stallLastBufEnd = buf;
+    }
+    if (st.stallTimer) return;
+
+    st.stallTimer = setInterval(function () {
+      if (st !== nativeState || !isDirectVideo(video) || !isInDom(video) || !isNativeEnabled() || st.recovering || st.gaveUp) {
+        stopStallWatch(st);
+        return;
+      }
+      var maxSec = nativeStallSeconds();
+      if (maxSec <= 0 || st.userPaused || (video.paused && !video.seeking) || video.ended) {
+        stopStallWatch(st);
+        return;
+      }
+      var tNow = Date.now();
+      var cTime = video.currentTime || 0;
+      var bEnd = bufferedEndNear(video, cTime);
+
+      if (Math.abs(cTime - st.stallLastTime) > 0.05 || bEnd > st.stallLastBufEnd + 0.05) {
+        st.stallLastTime = cTime;
+        st.stallLastBufEnd = bEnd;
+        st.stallSince = tNow;
+        return;
+      }
+
+      var waitedSec = (tNow - st.stallSince) / 1000;
+      if (waitedSec >= maxSec) {
+        stopStallWatch(st);
+        log('NATIVE STALL ' + Math.round(waitedSec) + 's at t=' + cTime.toFixed(1) + ' buf=' + bufferAhead(video) + 's');
+        triggerNativeRecovery(video, st, 'stall', null);
+      }
+    }, 1000);
+  }
+  function onNativeCapture(e) {
+    var el = e && e.target;
+    if (!el || el.tagName !== 'VIDEO') return;
+
+    var playerVideo = getPlayerVideo();
+    if (!playerVideo || el !== playerVideo) return;
+
+    var type = e.type;
+
+    // Если плеер уничтожается (Lampa убрала атрибут src) — сбрасываем состояние и не мешаем
+    if (!el.getAttribute('src')) {
+      if (nativeState && nativeState.video === el && !nativeState.reloadingNow) {
+        resetNativeState();
+      }
+      return;
+    }
+
+    if (!isDirectVideo(el)) return;
+    var st = getNativeState(el);
+    if (st.gaveUp) return;
+
+    // Режим активного восстановления: глушим события от Lampa и ведём перезагрузку сами
+    if (st.recovering) {
+      if (type === 'error') {
+        var rErr = el.error;
+        var rMsg = String((rErr && rErr.message) || '').toUpperCase();
+        if (rMsg.indexOf('EMPTY SRC') !== -1) return;
+        e.stopImmediatePropagation();
+        if (st.retryTimer) return; // уже ждём отложенную попытку
+        clearRecoveryTimers(st);
+        if (rErr && rErr.code === 3) {
+          giveUpNative(el, st, 'error', rErr);
+        } else {
+          triggerNativeRecovery(el, st, 'error', rErr);
+        }
+        return;
+      }
+
+      if (type === 'loadedmetadata') {
+        e.stopImmediatePropagation();
+        restoreTracksAndRate(el, st);
+        var live = !(el.duration > 0 && isFinite(el.duration));
+        st.seekIssued = true;
+        if (!live && st.targetPos > 0) {
+          var maxPos = el.duration > 1 ? Math.max(0, el.duration - 0.5) : el.duration;
+          st.actualDest = Math.min(st.targetPos, maxPos);
+          st.seekDone = false;
+          try {
+            el.currentTime = st.actualDest;
+          } catch (err) {}
+        } else {
+          st.actualDest = 0;
+          st.seekDone = true;
+        }
+        if (st.seekDone && st.reloadLoadedData) completeNativeRecovery(el, st);
+        return;
+      }
+
+      if (type === 'loadeddata') {
+        e.stopImmediatePropagation();
+        st.swallowLoadedData = false;
+        st.reloadLoadedData = true;
+        if (st.seekIssued && !el.seeking && (st.actualDest <= 0 || Math.abs(el.currentTime - st.actualDest) <= 1.5)) {
+          st.seekDone = true;
+        }
+        if (st.seekDone && st.reloadLoadedData) completeNativeRecovery(el, st);
+        return;
+      }
+
+      if (type === 'seeked') {
+        e.stopImmediatePropagation();
+        if (st.seekIssued && (st.actualDest <= 0 || Math.abs(el.currentTime - st.actualDest) < 10 || el.currentTime > 0)) {
+          st.seekDone = true;
+          if (st.reloadLoadedData || el.readyState >= 2) {
+            st.reloadLoadedData = true;
+            completeNativeRecovery(el, st);
+          }
+        }
+        return;
+      }
+
+      if (type === 'canplay') {
+        e.stopImmediatePropagation();
+        if (st.seekIssued && !el.seeking && (st.actualDest <= 0 || Math.abs(el.currentTime - st.actualDest) <= 1.5)) {
+          st.seekDone = true;
+          if (st.reloadLoadedData) completeNativeRecovery(el, st);
+        }
+        return;
+      }
+
+      if (type === 'waiting') {
+        if (!st.wantPlay) e.stopImmediatePropagation();
+        return;
+      }
+
+      if (type === 'progress') {
+        return;
+      }
+
+      // loadstart, emptied, abort, durationchange, timeupdate, ended, pause, play, seeking, stalled
+      e.stopImmediatePropagation();
+      return;
+    }
+
+    // Обычное воспроизведение (не в режиме восстановления)
+    if (type === 'loadeddata' && st.swallowLoadedData) {
+      st.swallowLoadedData = false;
+      e.stopImmediatePropagation();
+      return;
+    }
+    if (!isNativeEnabled()) return;
+
+    if (type === 'loadeddata') {
+      if (!st.started) {
+        st.started = true;
+        if (el.duration > 0 && isFinite(el.duration)) st.hadFiniteDuration = true;
+        log('NATIVE START ' + shortUrl(st.baseSrc) + ' dur=' + (isFinite(el.duration) ? Math.round(el.duration) + 's' : 'live'));
+      }
+      return;
+    }
+
+    if (type === 'play' || type === 'playing') {
+      st.userPaused = false;
+      if (el.currentTime > 0) {
+        st.started = true;
+        st.lastTime = el.currentTime;
+      }
+      if (type === 'playing') stopStallWatch(st);
+      return;
+    }
+
+    if (type === 'pause') {
+      if (!el.error && !el.ended) {
+        st.userPaused = true;
+        stopStallWatch(st);
+      }
+      return;
+    }
+
+    if (type === 'timeupdate') {
+      if (el.duration > 0 && isFinite(el.duration)) st.hadFiniteDuration = true;
+      if (el.currentTime > 0) {
+        st.started = true;
+        st.lastTime = el.currentTime;
+      }
+      return;
+    }
+
+    if (type === 'seeking') {
+      if (st.started) {
+        st.lastTime = el.currentTime || 0;
+        startStallWatch(el, st, true);
+      }
+      return;
+    }
+
+    if (type === 'waiting' || type === 'stalled') {
+      if (st.started) startStallWatch(el, st, false);
+      return;
+    }
+
+    if (type === 'ended') {
+      stopStallWatch(st);
+      return;
+    }
+
+    if (type === 'error') {
+      var err = el.error;
+      if (!err || typeof err.code === 'undefined') return;
+      var msg = String(err.message || '').toUpperCase();
+      if (msg.indexOf('EMPTY SRC') !== -1) return;
+
+      // Ошибки на самом старте (видео ещё не играло) не перехватываем — отдаём Lampa / резерву / mulabar
+      var alreadyPlayed = st.started || el.currentTime > 0;
+      if (!alreadyPlayed) return;
+
+      // MEDIA_ERR_NETWORK (2) и MEDIA_ERR_SRC_NOT_SUPPORTED (4, если поток уже играл) восстанавливаем
+      if (err.code === 2 || err.code === 4) {
+        e.stopImmediatePropagation();
+        triggerNativeRecovery(el, st, 'error', err);
+      }
+    }
+  }
+
+  function hookNativeVideo() {
+    if (!document || !document.addEventListener) return;
+    var events = [
+      'loadstart', 'emptied', 'abort', 'durationchange', 'loadedmetadata',
+      'loadeddata', 'canplay', 'playing', 'play', 'pause', 'waiting',
+      'stalled', 'seeking', 'seeked', 'timeupdate', 'progress', 'ended', 'error'
+    ];
+    for (var i = 0; i < events.length; i++) {
+      document.addEventListener(events[i], onNativeCapture, true);
+    }
+  }
+
+  hookNativeVideo();
+
   // ---------------------------------------------------------------- меню настроек
   function addSettings() {
     if (!window.Lampa || !Lampa.SettingsApi) return;
@@ -406,13 +1047,44 @@
     });
     Lampa.SettingsApi.addParam({
       component: 'hls_boost',
+      param: { name: 'hls_boost_native', type: 'trigger', "default": true },
+      field: { name: 'Восстановление прямых видео (mp4/mkv)', description: 'При обрыве сети перезапускать прямое видео с той же секунды без «шума» и сброса дорожек.' }
+    });
+    Lampa.SettingsApi.addParam({
+      component: 'hls_boost',
+      param: {
+        name: 'hls_boost_native_stall',
+        type: 'select',
+        values: { auto: 'Авто (ПК 15с, ТВ 20с)', 10: '10 секунд', 15: '15 секунд', 20: '20 секунд', 30: '30 секунд', off: 'Выкл.' },
+        "default": 'auto'
+      },
+      field: { name: 'Перезапуск при зависании через', description: 'Если прямое видео крутит загрузку без прогресса позиции и буфера дольше этого времени.' }
+    });
+    Lampa.SettingsApi.addParam({
+      component: 'hls_boost',
       param: { name: 'hls_boost_log', type: 'trigger', "default": true },
-      field: { name: 'Журнал', description: 'Писать скорость сегментов и остановки в Меню → Консоль → HLS.' }
+      field: { name: 'Журнал', description: 'Писать скорость сегментов, остановки и восстановление в Меню → Консоль → HLS.' }
     });
   }
 
-  try {
+  var settingsAdded = false;
+  function tryAddSettings() {
+    if (settingsAdded || !window.Lampa || !Lampa.SettingsApi) return;
+    settingsAdded = true;
     addSettings();
+  }
+
+  try {
+    tryAddSettings();
+    if (!settingsAdded && window.Lampa && Lampa.Listener && typeof Lampa.Listener.follow === 'function') {
+      Lampa.Listener.follow('app', function (e) {
+        if (e && e.type === 'ready') {
+          try {
+            tryAddSettings();
+          } catch (err) {}
+        }
+      });
+    }
   } catch (e) {
     try {
       console.log('HLS', 'settings error ' + e.message);
@@ -421,6 +1093,7 @@
 
   try {
     console.log('HLS', 'HLS Boost ' + VERSION + ' loaded, hls.js ' + (window.Hls ? 'hooked' : 'waiting') +
-      ', tv=' + isTv() + ', buffer=' + bufferSeconds() + 's');
+      ', tv=' + isTv() + ', buffer=' + bufferSeconds() + 's, native=' + isOn('hls_boost_native') +
+      ', nativeStall=' + nativeStallSeconds() + 's');
   } catch (e) {}
 })();
